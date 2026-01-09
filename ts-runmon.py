@@ -8,7 +8,7 @@ import os
 import requests
 import logging
 from logging.handlers import RotatingFileHandler
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -22,8 +22,24 @@ API_TOKEN_WARNING_DAYS = int(API_TOKEN_WARNING_DAYS)
 NODE_KEY_WARNING_DAYS = os.getenv('NODE_KEY_WARNING_DAYS', 5)
 NODE_KEY_WARNING_DAYS = int(NODE_KEY_WARNING_DAYS)
 TAILNET = os.getenv('TAILNET', '-')
+TAILSCALE_TZ = os.getenv('TAILSCALE_TZ', 'UTC')
 # Константы
 TAILSCALE_API_BASE = "https://api.tailscale.com/api/v2"
+
+def get_timezone():
+    """Возвращает timezone объект на основе переменной окружения TAILSCALE_TZ"""
+    try:
+        if TAILSCALE_TZ.upper() == 'UTC':
+            return timezone.utc
+        else:
+            import pytz
+            return pytz.timezone(TAILSCALE_TZ)
+    except (ImportError, AttributeError):
+        print(f"Предупреждение: не удалось загрузить timezone '{TAILSCALE_TZ}', используется UTC")
+        return timezone.utc
+    except Exception as e:
+        print(f"Предупреждение: ошибка при загрузке timezone '{TAILSCALE_TZ}': {e}, используется UTC")
+        return timezone.utc
 
 
 class TelegramLogHandler(logging.Handler):
@@ -128,46 +144,11 @@ def send_telegram_message(message):
         logger.error(f"Ошибка отправки в Telegram: {e}")
         return False
 
-def get_api_token_expiry_1():
-    """
-    Получает дату истечения срока действия текущего API токена через Tailscale API.
-    Возвращает datetime объект или None в случае ошибки.
-    """
-    # Используем endpoint для получения информации о текущем ключе
-    url = f"{TAILSCALE_API_BASE}/user/current/token"
-    headers = {'Authorization': f'Bearer {TAILSCALE_API_TOKEN}'}
-
-    try:
-        logger.debug("Запрос информации о API токене...")
-        response = requests.get(url, headers=headers, timeout=10)
-        
-        # Если endpoint не доступен, используем альтернативный метод
-        if response.status_code == 404:
-            logger.debug("Основной endpoint не найден, используем альтернативный метод")
-            return get_api_token_expiry_fallback()
-        
-        response.raise_for_status()
-        token_info = response.json()
-        
-        logger.debug(f"Ответ API о токене: {token_info}")
-        
-        expiry_str = token_info.get('expires')
-        if expiry_str:
-            # Конвертируем строку в datetime объект
-            expiry_date = datetime.fromisoformat(expiry_str.replace('Z', '+00:00')).replace(tzinfo=None)
-            logger.debug(f"Срок действия API токена: {expiry_date}")
-            return expiry_date
-        else:
-            logger.warning("Не удалось получить дату истечения срока из API ответа")
-            return None
-            
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Ошибка при запросе информации о API токене: {e}")
-        # return get_api_token_expiry_fallback()
 
 def get_api_token_expiry():
     """
     получение информации о сроке действия токена через список ключей 
+    Возвращает самую раннюю дату истечения среди всех активных API ключей
     """
     url = f"{TAILSCALE_API_BASE}/tailnet/{TAILNET}/keys"
     headers = {'Authorization': f'Bearer {TAILSCALE_API_TOKEN}'}
@@ -180,21 +161,42 @@ def get_api_token_expiry():
         
         logger.debug(f"Получено ключей: {len(keys_data.get('keys', []))}")
         
-        # Здесь нужно найти ваш текущий токен в списке
-        # Это сложно без точного идентификатора, поэтому просто проверяем первый неотозванный ключ
+        # Находим все активные API ключи и выбираем тот, что истечет раньше
         keys = keys_data.get('keys', [])
+        active_api_keys = []
+        
         for key in keys:
             key_type = key.get('keyType')
             if not key.get('revoked') and not key.get('expired') and key_type == 'api':
                 expiry_str = key.get('expires')
                 if expiry_str:
-                    expiry_date = datetime.fromisoformat(expiry_str.replace('Z', '+00:00')).replace(tzinfo=None)
-                    key_name = key.get('description')
+                    expiry_date = datetime.fromisoformat(expiry_str.replace('Z', '+00:00'))
+                    key_name = key.get('description', 'Без имени')
+                    active_api_keys.append({
+                        'name': key_name,
+                        'expiry': expiry_date
+                    })
                     logger.debug(f"Найден активный API ключ '{key_name}' с истечением: {expiry_date}")
-                    return expiry_date
         
-        logger.warning("Не найден активный API токен в списке ключей")
-        return None
+        if not active_api_keys:
+            logger.warning("Не найдено активных API токенов в списке ключей")
+            return None
+        
+        # Сортируем по дате истечения и берем самую раннюю
+        active_api_keys.sort(key=lambda x: x['expiry'])
+        earliest_expiry = active_api_keys[0]['expiry']
+        earliest_key_name = active_api_keys[0]['name']
+        
+        logger.info(f"Найдено {len(active_api_keys)} активных API ключей. Ближайший срок истечения у '{earliest_key_name}': {earliest_expiry}")
+        
+        # Если есть ключи с истечением позже warning периода, не считаем это проблемой
+        for key_info in active_api_keys:
+            days_until_expiry = (key_info['expiry'] - datetime.now(get_timezone())).days
+            if days_until_expiry > API_TOKEN_WARNING_DAYS:
+                logger.info(f"Найден API ключ '{key_info['name']}' со сроком действия {days_until_expiry} дней, уведомление не требуется")
+                return None
+        
+        return {'expiry': earliest_expiry, 'name': earliest_key_name}
         
     except requests.exceptions.RequestException as e:
         logger.error(f"Ошибка при альтернативном запросе информации о API токене: {e}")
@@ -206,32 +208,39 @@ def check_api_token_expiry():
     """
     logger.info("🔐 Проверка срока действия API токена...")
     
-    api_token_exp_date = get_api_token_expiry()
+    api_token_info = get_api_token_expiry()
     
-    if not api_token_exp_date:
-        error_msg = "Не удалось определить срок действия API токена через API"
-        logger.error(error_msg)
-        return False
+    # Если None - значит есть API ключи с хорошим сроком действия, уведомление не требуется
+    if not api_token_info:
+        logger.info("Все API ключи в порядке или найдены ключи с длительным сроком действия")
+        return True
 
     try:
-        today = datetime.now()
+        api_token_exp_date = api_token_info['expiry']
+        api_token_name = api_token_info['name']
+        
+        today = datetime.now(get_timezone())
         days_until_api_expiry = (api_token_exp_date - today).days
         
-        logger.debug(f"API токен истечет через {days_until_api_expiry} дней (дата: {api_token_exp_date.strftime('%d.%m.%Y')})")
+        logger.debug(f"API токен '{api_token_name}' истечет через {days_until_api_expiry} дней (дата: {api_token_exp_date.strftime('%d.%m.%Y')})")
         
         if days_until_api_expiry <= API_TOKEN_WARNING_DAYS:
             message = (
-                f"🔐 <b>Предупреждение об истечении срока API токена</b>\n\n"
-                f"Срок действия вашего Tailscale API токена истечет через: "
-                f"<b>{days_until_api_expiry} дней</b>\n"
+                f"🔐 <b>Срок действия API токена сети TAILSCALE истекает</b>\n\n"
+                f"Ключ: <code>{api_token_name}</code>\n"
+                f"Срок действия истечет через: <b>{days_until_api_expiry} дней</b>\n"
                 f"Дата истечения: <b>{api_token_exp_date.strftime('%d.%m.%Y')}</b>\n\n"
-                f"⚠️ <a href='https://login.tailscale.com/admin/settings/keys'>Обновите API токен чтобы скрипт продолжал работать</a>"
+                f"⚠️ <a href='https://login.tailscale.com/admin/settings/keys'>Обновите API токен чтобы скрипт продолжал работать</a>\n"
+                f"<tg-spoiler>Новый токен надо вставить в <code>~/bin/.env</code> файл</tg-spoiler>\n\n"
+               
             )
             if send_telegram_message(message):
-                logger.info(f"Уведомление об истечении API токена отправлено ({days_until_api_expiry} дней)")
+                logger.info(f"Уведомление об истечении API токена '{api_token_name}' отправлено ({days_until_api_expiry} дней)")
                 return True
+            else:
+                return False
         else:
-            logger.info(f"API токен истечет через {days_until_api_expiry} дней, уведомление не требуется")
+            logger.info(f"API токен '{api_token_name}' истечет через {days_until_api_expiry} дней, уведомление не требуется")
             return True
             
     except Exception as e:
@@ -242,7 +251,6 @@ def check_devices_key_expiry():
     """
     Получает список устройств и проверяет срок действия node key для каждого.
     """
-    url = f"{TAILSCALE_API_BASE}/devices"
     url = f"{TAILSCALE_API_BASE}/tailnet/{TAILNET}/devices"
     headers = {'Authorization': f'Bearer {TAILSCALE_API_TOKEN}'}
 
@@ -257,7 +265,7 @@ def check_devices_key_expiry():
         logger.debug(f"Детали устройств: {devices}")
 
         notifications_sent = 0
-        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        today = datetime.now(get_timezone()).replace(hour=0, minute=0, second=0, microsecond=0)
 
         for device in devices:
             ts_user = device.get('user', 'NoName')
@@ -282,7 +290,7 @@ def check_devices_key_expiry():
 
             # Преобразуем строку в дату
             try:
-                expiry_date = datetime.fromisoformat(expiry_timestamp.replace('Z', '+00:00')).replace(tzinfo=None)
+                expiry_date = datetime.fromisoformat(expiry_timestamp.replace('Z', '+00:00'))
                 logger.debug(f"Устройство '{device_name}': дата истечения ключа - {expiry_date}")
             except ValueError as e:
                 logger.error(f"Устройство '{device_name}': ошибка формата даты '{expiry_timestamp}': {e}")
